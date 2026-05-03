@@ -138,10 +138,12 @@ class _Version:
             or version_lower.endswith("dev")
         )
 
-        self._release = tuple(int(p) for p in release_str.split("."))
-        while len(self._release) < 3:
-            self._release = (*self._release, 0)
-        self._release = tuple(self._release)
+        release_parts = tuple(int(p) for p in release_str.split("."))
+        while len(release_parts) > 1 and release_parts[-1] == 0:
+            release_parts = release_parts[:-1]
+        while len(release_parts) < 3:
+            release_parts = (*release_parts, 0)
+        self._release = release_parts
 
         if pre_l:
             pre_l = pre_l.lower()
@@ -381,7 +383,14 @@ def _version_in_range(
 ) -> bool:
     """Check if a version falls within a range [from_version, to_version).
 
-    This uses proper PEP 440 comparison rules including pre-release handling.
+    This uses proper PEP 440 comparison rules with a practical twist for
+    pre-release versions at the upper bound:
+
+    - For from_version: Pre-release versions are compared normally (PEP 440)
+    - For to_version: If the actual version is a pre-release/dev version AND
+      its release tuple matches to_version's release tuple, it is considered
+      out of range. This means "3.11rc1" is NOT in [3.9, 3.11) because
+      it belongs to the 3.11 series.
 
     Args:
         version: The version to check.
@@ -403,6 +412,8 @@ def _version_in_range(
 
     if to_version is not None:
         t = _Version(to_version)
+        if (v.is_prerelease or v.is_devrelease) and v.release == t.release:
+            return False
         if v >= t:
             return False
 

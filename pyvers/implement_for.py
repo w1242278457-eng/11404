@@ -14,16 +14,400 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any, TypeVar
 
 
+class VersionError(Exception):
+    """Base exception for version-related errors."""
+
+    def __init__(self, message: str, version: str | None = None) -> None:
+        self.version = version
+        super().__init__(message)
+
+    def __str__(self) -> str:
+        if self.version is not None:
+            return f"{self.args[0]} (version: {self.version!r})"
+        return self.args[0]
+
+
+class VersionParseError(VersionError):
+    """Raised when a version string cannot be parsed."""
+
+    def __init__(self, message: str, version: str | None = None) -> None:
+        super().__init__(message, version)
+
+
+class VersionComparisonError(VersionError):
+    """Raised when version comparison fails."""
+
+    pass
+
+
+_PRE_RELEASE_ORDER = {"a": 0, "b": 1, "rc": 2, "alpha": 0, "beta": 1}
+
+_VERSION_PATTERN = re.compile(
+    r"""
+    ^
+    v?
+    (?P<release>\d+(?:\.\d+)*)
+    (?:
+        (?P<pre_l>a|b|rc|alpha|beta)
+        (?P<pre_n>\d+)?
+    )?
+    (?:
+        [.-]?post
+        (?P<post_n>\d+)
+    )?
+    (?:
+        [.-]?dev
+        (?P<dev_n>\d+)?
+    )?
+    (?:
+        \+
+        (?P<local_part>[a-zA-Z0-9._-]+)
+    )?
+    $
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
+
+class _Version:
+    """Unified version parser and comparator following PEP 440.
+
+    This class provides consistent parsing, comparison, and normalization
+    for version strings. It handles:
+
+    - Basic release versions: "3.10", "3.10.0", "3.10.0.0"
+    - Pre-release versions: "3.10a1", "3.10b2", "3.10rc1"
+    - Development versions: "3.10-dev", "3.10.dev0"
+    - Post-release versions: "3.10.post1", "3.10-post2"
+    - Local versions: "3.10+local.1"
+
+    Comparison rules (PEP 440):
+    - Release versions > pre-release versions > development versions
+    - Pre-release order: alpha < beta < rc
+    - Post-release versions > base versions
+    - Local versions are ignored in comparison for compatibility
+    """
+
+    __slots__ = (
+        "_original",
+        "_release",
+        "_pre",
+        "_pre_num",
+        "_post",
+        "_dev",
+        "_local",
+        "_key",
+    )
+
+    def __init__(self, version: str) -> None:
+        if not isinstance(version, str):
+            raise VersionParseError(
+                "Version must be a string",
+                version=str(version) if version is not None else None,
+            )
+
+        self._original = version.strip()
+
+        if not self._original:
+            raise VersionParseError("Version string cannot be empty", version=version)
+
+        self._parse(self._original)
+        self._key = self._make_comparison_key()
+
+    def _parse(self, version: str) -> None:
+        """Parse the version string into its components."""
+        version_lower = version.lower()
+        match = _VERSION_PATTERN.match(version_lower)
+
+        if not match:
+            raise VersionParseError(
+                f"Cannot parse version string. Expected format like '3.10', '3.10.0', '3.10rc1', '3.10-dev'",
+                version=self._original,
+            )
+
+        release_str = match.group("release")
+        pre_l = match.group("pre_l")
+        pre_n = match.group("pre_n")
+        post_n = match.group("post_n")
+        dev_n = match.group("dev_n")
+        local_part = match.group("local_part")
+
+        dev_match = dev_n is not None or (
+            "-dev" in version_lower
+            or ".dev" in version_lower
+            or version_lower.endswith("dev")
+        )
+
+        self._release = tuple(int(p) for p in release_str.split("."))
+        while len(self._release) < 3:
+            self._release = (*self._release, 0)
+        self._release = tuple(self._release)
+
+        if pre_l:
+            pre_l = pre_l.lower()
+            if pre_l in ("alpha", "a"):
+                self._pre = "a"
+            elif pre_l in ("beta", "b"):
+                self._pre = "b"
+            elif pre_l == "rc":
+                self._pre = "rc"
+            else:
+                self._pre = None
+
+            self._pre_num = int(pre_n) if pre_n is not None else 0
+        else:
+            self._pre = None
+            self._pre_num = None
+
+        self._post = int(post_n) if post_n is not None else None
+
+        if dev_n is not None:
+            self._dev = int(dev_n)
+        elif dev_match:
+            self._dev = 0
+        else:
+            self._dev = None
+
+        self._local = local_part
+
+    def _make_comparison_key(self) -> tuple:
+        """Create a tuple key for comparison operations.
+
+        Key structure:
+        - release tuple (normalized to at least 3 parts)
+        - is_release (0 for pre/dev, 1 for release/post)
+        - pre_release_order (-inf for release, 0-2 for pre, -inf for dev)
+        - pre_num
+        - post (0 for none, >0 for post-release)
+        - dev_num (-inf for non-dev, >=0 for dev)
+        """
+        release_key = self._release
+
+        if self._dev is not None:
+            is_release = 0
+            pre_order = float("-inf")
+            pre_num = 0
+        elif self._pre is not None:
+            is_release = 0
+            pre_order = _PRE_RELEASE_ORDER.get(self._pre, -1)
+            pre_num = self._pre_num or 0
+        else:
+            is_release = 1
+            pre_order = float("inf")
+            pre_num = 0
+
+        post_key = self._post if self._post is not None else -1
+
+        dev_key = self._dev if self._dev is not None else float("-inf")
+
+        return (release_key, is_release, pre_order, pre_num, post_key, dev_key)
+
+    @property
+    def release(self) -> tuple[int, ...]:
+        """The release segment as a tuple of integers.
+        Always normalized to at least 3 components.
+        """
+        return self._release
+
+    @property
+    def major(self) -> int:
+        """Major version number (first component)."""
+        return self._release[0]
+
+    @property
+    def minor(self) -> int:
+        """Minor version number (second component)."""
+        return self._release[1]
+
+    @property
+    def micro(self) -> int:
+        """Micro/patch version number (third component)."""
+        return self._release[2]
+
+    @property
+    def is_prerelease(self) -> bool:
+        """True if this is a pre-release version (alpha, beta, rc)."""
+        return self._pre is not None
+
+    @property
+    def is_devrelease(self) -> bool:
+        """True if this is a development version."""
+        return self._dev is not None
+
+    @property
+    def is_postrelease(self) -> bool:
+        """True if this is a post-release version."""
+        return self._post is not None
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, (_Version, str)):
+            return NotImplemented
+        if isinstance(other, str):
+            try:
+                other = _Version(other)
+            except VersionParseError:
+                return False
+        return self._key == other._key
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, (_Version, str)):
+            return NotImplemented
+        if isinstance(other, str):
+            other = _Version(other)
+        return self._key < other._key
+
+    def __le__(self, other: object) -> bool:
+        return self < other or self == other
+
+    def __gt__(self, other: object) -> bool:
+        return not (self <= other)
+
+    def __ge__(self, other: object) -> bool:
+        return not (self < other)
+
+    def __hash__(self) -> int:
+        return hash(self._key)
+
+    def __repr__(self) -> str:
+        return f"_Version({self._original!r})"
+
+    def __str__(self) -> str:
+        return self.normalize()
+
+    def normalize(self) -> str:
+        """Return a normalized string representation of the version.
+
+        Examples:
+            - "3.10" -> "3.10.0"
+            - "3.10.0" -> "3.10.0"
+            - "3.10rc1" -> "3.10.0rc1"
+            - "3.10-dev" -> "3.10.0.dev0"
+            - "v3.10.0.post1" -> "3.10.0.post1"
+        """
+        parts = [".".join(str(p) for p in self._release)]
+
+        if self._pre is not None:
+            pre_str = self._pre
+            if self._pre_num is not None:
+                pre_str += str(self._pre_num)
+            parts.append(pre_str)
+
+        if self._post is not None:
+            parts.append(f".post{self._post}")
+
+        if self._dev is not None:
+            parts.append(f".dev{self._dev}")
+
+        if self._local is not None:
+            parts.append(f"+{self._local}")
+
+        return "".join(parts)
+
+    def to_tuple(self) -> tuple[int, ...]:
+        """Return the release segment as a tuple for backward compatibility.
+
+        This is equivalent to the old _parse_version() output but with
+        consistent normalization.
+
+        Examples:
+            - "3.10" -> (3, 10, 0)
+            - "3.10.0" -> (3, 10, 0)
+            - "3.10rc1" -> (3, 10, 0)
+        """
+        return self._release
+
+
 def _parse_version(version: str) -> tuple[int, ...]:
     """Parse a version string into a tuple of integers for comparison.
 
     Handles PEP 440 versions by extracting the release segment (numeric parts).
-    Examples: "1.2.3" -> (1, 2, 3), "2.0.0rc1" -> (2, 0, 0), "1.0a1" -> (1, 0)
+    This function is kept for backward compatibility.
+
+    Examples:
+        - "1.2.3" -> (1, 2, 3)
+        - "2.0.0rc1" -> (2, 0, 0)
+        - "3.10" -> (3, 10, 0)
+        - "3.10-dev" -> (3, 10, 0)
     """
-    # Extract only the numeric release parts, stopping at first non-numeric segment
-    parts = re.split(r"[^0-9]+", version)
-    # Filter out empty strings and convert to integers
-    return tuple(int(p) for p in parts if p)
+    try:
+        v = _Version(version)
+        return v.to_tuple()
+    except VersionParseError:
+        parts = re.split(r"[^0-9]+", version)
+        result = tuple(int(p) for p in parts if p)
+        while len(result) < 3:
+            result = (*result, 0)
+        return result
+
+
+def _version_ge(version: str, other: str) -> bool:
+    """Check if version is greater than or equal to other.
+
+    Args:
+        version: The version to check.
+        other: The version to compare against.
+
+    Returns:
+        True if version >= other, following PEP 440 rules.
+
+    Raises:
+        VersionParseError: If either version string cannot be parsed.
+    """
+    v = _Version(version)
+    o = _Version(other)
+    return v >= o
+
+
+def _version_lt(version: str, other: str) -> bool:
+    """Check if version is less than other.
+
+    Args:
+        version: The version to check.
+        other: The version to compare against.
+
+    Returns:
+        True if version < other, following PEP 440 rules.
+
+    Raises:
+        VersionParseError: If either version string cannot be parsed.
+    """
+    v = _Version(version)
+    o = _Version(other)
+    return v < o
+
+
+def _version_in_range(
+    version: str, from_version: str | None, to_version: str | None
+) -> bool:
+    """Check if a version falls within a range [from_version, to_version).
+
+    This uses proper PEP 440 comparison rules including pre-release handling.
+
+    Args:
+        version: The version to check.
+        from_version: Lower bound (inclusive). None means no lower bound.
+        to_version: Upper bound (exclusive). None means no upper bound.
+
+    Returns:
+        True if version is in [from_version, to_version).
+
+    Raises:
+        VersionParseError: If any version string cannot be parsed.
+    """
+    v = _Version(version)
+
+    if from_version is not None:
+        f = _Version(from_version)
+        if v < f:
+            return False
+
+    if to_version is not None:
+        t = _Version(to_version)
+        if v >= t:
+            return False
+
+    return True
+
 
 if TYPE_CHECKING:
     from typing import Self
@@ -212,10 +596,30 @@ class implement_for:  # noqa: N801
     def check_version(
         version: str, from_version: str | None, to_version: str | None
     ) -> bool:
-        version_tuple = _parse_version(version)
-        return (
-            from_version is None or version_tuple >= _parse_version(from_version)
-        ) and (to_version is None or version_tuple < _parse_version(to_version))
+        """Check if a version falls within a range [from_version, to_version).
+
+        This method uses PEP 440 compliant version comparison with proper
+        handling of pre-release, development, and post-release versions.
+
+        Args:
+            version: The version string to check (e.g., "3.10", "3.10rc1", "3.10-dev").
+            from_version: Lower bound (inclusive). None means no lower bound.
+            to_version: Upper bound (exclusive). None means no upper bound.
+
+        Returns:
+            True if version is in the range [from_version, to_version).
+
+        Note:
+            For backward compatibility, if a version string cannot be parsed
+            by the PEP 440 parser, it falls back to simple numeric extraction.
+        """
+        try:
+            return _version_in_range(version, from_version, to_version)
+        except VersionParseError:
+            version_tuple = _parse_version(version)
+            return (
+                from_version is None or version_tuple >= _parse_version(from_version)
+            ) and (to_version is None or version_tuple < _parse_version(to_version))
 
     @staticmethod
     def get_class_that_defined_method(f: Callable) -> Any | None:
